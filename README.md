@@ -35,6 +35,34 @@ Distribute the same bundle and keep separate JSONL files. Use stable, distinct r
 python3 frame_review_ledger.py audit movie.mp4 frames anna.jsonl boris.jsonl --require-native
 ```
 
+### Independent frame-review packets
+
+A coordinator can export only the PNGs each reviewer needs. Collaborators who already have the same original video can prepare their own packets independently. For the seven-frame synthetic clip above:
+
+```sh
+python3 frame_review_ledger.py prepare demo.mkv left-frames --range 0:3
+python3 frame_review_ledger.py prepare demo.mkv right-frames --range 4:6
+```
+
+Send reviewers their respective folder, including its manifest. They can use `note` without downloading the video or any other reviewer's frames. Indexes are absolute: the right-hand packet starts at frame 4, not 0. For example, **only after actually inspecting the respective frames**, record your observations:
+
+```sh
+python3 frame_review_ledger.py note left-frames 3 --view native --reviewer alice --note "Replace with your observation" >> alice.jsonl
+python3 frame_review_ledger.py note right-frames 4 --view native --reviewer boris --note "Replace with your observation" >> boris.jsonl
+```
+
+On the auditing machine, gather the notes, the participating bundles and the original source:
+
+```sh
+python3 frame_review_ledger.py audit demo.mkv left-frames alice.jsonl boris.jsonl --also-bundle right-frames --require-native
+```
+
+With those two notes the result is **7 sampled, 2 native-size claims out of 7**, missing `[[0,2],[5,6]]`, exit 1. Repeat `--also-bundle DIR` for more packets. A claim outside every supplied packet is invalid. Overlap is allowed: every supplied copy is verified, even if another copy is intact, and each source index counts only once.
+
+`--range START:END` includes both zero-based endpoints. The default stride with an explicit range is 1. `--range 1:6 --every 3` selects indexes 1 and 4. A range extending outside the decoded video is rejected, not clipped. Without a range, the original default stride of 30 and v1 whole-video manifest format are unchanged. The new auditor accepts v1 and v2 ranged bundles together. Earlier auditors do not read v2 bundles; the note format has not changed.
+
+Each `prepare` still decodes the full source: packets save disk space and transfer bandwidth, not the work of finding the true denominator. A combined `audit` decodes the source **once** and verifies every supplied PNG against it. Use the same immutable video, not trimmed or re-encoded subclips. Coverage is always measured against that entire video, never just the assigned ranges.
+
 If both reviewers inspected frame 10, it counts **once** for that mode. Repeating the same reviewer/index/mode is an invalid duplicate, even across files. To correct a mistaken note for that key, edit the original line rather than appending a second one. A frame can be recorded in more than one mode; **do not add the three coverage counts**. Frame indexes, not timestamps or image uniqueness, define the denominator. Two identical-looking frames at different indexes require separate notes for full coverage.
 
 | Exit from `audit` | Meaning |
@@ -47,7 +75,7 @@ Successful commands and data errors emit one JSON object on stdout. CLI usage er
 
 ## What gets verified
 
-* `prepare` decodes the first non-cover-art video stream in presentation order, without manufacturing frames at an average FPS. It exports native-size RGB PNGs at the requested stride (default: 30) and records source-file SHA-256, sampled indexes, dimensions and RGB digests. It does not export audio.
+* `prepare` decodes the first non-cover-art video stream in presentation order, without manufacturing frames at an average FPS. It exports native-size RGB PNGs at the requested stride/range and records source-file SHA-256, sampled indexes, dimensions and RGB digests. It does not export audio.
 * `note` checks the sampled PNG against the manifest. It records **a self-reported observation**, not a generated pass/fail verdict. The tool does not open the image, identify the reviewer, or certify their attention.
 * `audit` checks the source-file digest, decodes the entire stream again, verifies the real frame count, compares sampled source pixels against the PNGs and notes, rejects incompatible entries, then calculates the union of observed indexes. Even a manifest edited to reduce the denominator must match the fresh decode.
 
