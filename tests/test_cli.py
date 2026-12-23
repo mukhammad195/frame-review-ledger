@@ -127,6 +127,108 @@ class LedgerTest(unittest.TestCase):
         self.assertEqual([], report["missing_native_ranges"])
         self.assertNotIn("quality_passed", report)
 
+    def shard(self, name, bounds, *options):
+        path = self.root / name
+        report = self.cli("prepare", self.video, path, "--range", bounds, *options)
+        return path, report
+
+    def observations(self, bundle, indices, who="B", view="native"):
+        return [self.cli("note", bundle, i, "--reviewer", who, "--view", view,
+                         "--note", "synthetic test record") for i in indices]
+
+    def test_disjoint_review_packets_share_only_the_immutable_source(self):
+        left, l = self.shard("left", "0:2")
+        right, r = self.shard("right", "3:6")
+        self.assertEqual([0, 1, 2], l["sampled_indices"])
+        self.assertEqual([3, 4, 5, 6], r["sampled_indices"])
+        self.assertEqual(4, len(list(right.glob("*.png"))))
+        self.assertFalse((right / "frame-000000000.png").exists())
+        self.assertEqual([3, 6], json.loads((right / "manifest.json").read_text())["frame_range"])
+        self.assertEqual("frame-review-ledger.bundle/2",
+                         json.loads((right / "manifest.json").read_text())["schema"])
+        a = self.log("left.jsonl", *self.observations(left, range(3), who="A"))
+        b = self.log("right.jsonl", *self.observations(right, range(3, 7)))
+        self.assertEqual([[3, 6]], self.cli("audit", self.video, left, a, "--also-bundle",
+                                           right, "--require-native", expected=1)["missing_native_ranges"])
+        complete = self.cli("audit", self.video, left, a, b, "--also-bundle", right,
+                            "--require-native")
+        self.assertEqual((7, 7, 7, []), tuple(complete[k] for k in ("decoded_frames",
+                         "sampled_frames", "native_reviewed", "missing_native_ranges")))
+
+    def test_range_stride_starts_at_first_absolute_index(self):
+        bundle, result = self.shard("odd", "1:6", "--every", 3)
+        self.assertEqual([1, 4], result["sampled_indices"])
+        self.assertEqual(4, self.observations(bundle, [4])[0]["index"])
+        for idx in (0, 2, 5, 6):
+            with self.subTest(idx=idx):
+                self.cli("note", bundle, idx, "--reviewer", "X", "--view", "native",
+                         "--note", "synthetic", expected=2)
+
+    def test_explicit_range_must_exist_in_full_and_leaves_no_bundle_on_failure(self):
+        for bounds in ("3:2", "3:", "x:3", "6:7", "7:9"):
+            with self.subTest(bounds=bounds):
+                self.cli("prepare", self.video, self.bundle, "--range", bounds, expected=2)
+                self.assertFalse(self.bundle.exists())
+
+    def test_vfr_legacy_and_overlapping_packet_count_unique_notes_and_samples(self):
+        vfr = self.root / "gaps.mkv"
+        subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-i", str(self.video),
+                        "-vf", "select='eq(n,0)+eq(n,2)+eq(n,6)'", "-fps_mode", "passthrough",
+                        "-c:v", "ffv1", str(vfr)], check=True)
+        self.video = vfr
+        self.prep(2)  # v1 samples 0 and 2 of the three decoded frames
+        right, _ = self.shard("right", "1:2")
+        a = self.log("one.jsonl", self.entry(0), self.entry(2))
+        b = self.log("two.jsonl", *self.observations(right, [1, 2], who="B"))
+        r = self.report(a, b, "--also-bundle", right, "--require-native")
+        self.assertEqual((3, 3, 3), (r["decoded_frames"], r["sampled_frames"], r["native_reviewed"]))
+        self.report(a, b, b, "--also-bundle", right, expected=2)
+        self.report(b, expected=2)  # index 1 isn't in the only supplied bundle
+
+    def test_overlap_checks_each_png_even_with_no_claims(self):
+        self.prep(1)
+        right, _ = self.shard("right", "2:5")
+        Image.new("RGB", (48, 32), "cyan").save(right / "frame-000000003.png")
+        for first, other in ((self.bundle, right), (right, self.bundle)):
+            with self.subTest(first=first.name):
+                self.assertIn("pixel", self.cli("audit", self.video, first, "--also-bundle",
+                                                other, expected=2)["error"])
+
+    def test_rejects_forged_range_indexes_denominators_and_foreign_bundle(self):
+        self.prep(1)
+        r, _ = self.shard("right", "3:4")
+        manifest = r / "manifest.json"
+        original = json.loads(manifest.read_text())
+        for update in ({"frame_range": [True, 4]}, {"frame_range": [2, 3]},
+                       {"frame_range": [3, 7]}, {"frame_range": [3, 3]},
+                       {"decoded_frames": 6}, {"source_sha256": "0" * 64}):
+            with self.subTest(update=update):
+                manifest.write_text(json.dumps(dict(original, **update)))
+                self.report("--also-bundle", r, expected=2)
+        manifest.write_text(json.dumps(original))
+        (r / "frame-000000003.png").unlink()
+        self.report("--also-bundle", r, expected=2)
+
+    def test_audit_actually_decodes_source_once_with_multiple_packets(self):
+        import importlib.util
+        import io
+        from contextlib import redirect_stdout
+        from unittest.mock import patch
+
+        a, _ = self.shard("a", "0:1")
+        b, _ = self.shard("b", "2:4")
+        c, _ = self.shard("c", "5:6")
+        spec = importlib.util.spec_from_file_location("ledger_under_test", CLI)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        argv = [str(CLI), "audit", str(self.video), str(a), "--also-bundle", str(b),
+                "--also-bundle", str(c), "--require-native"]
+        with patch.object(mod, "decode", wraps=mod.decode) as decoder, patch.object(
+                sys, "argv", argv), redirect_stdout(io.StringIO()) as stream:
+            self.assertEqual(1, mod.main())  # complete export, no native review
+            self.assertEqual(1, decoder.call_count)
+        self.assertEqual(7, json.loads(stream.getvalue())["sampled_frames"])
+
     def test_variable_rate_input_keeps_only_real_frames(self):
         vfr = self.root / "vfr.mkv"
         subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-i", str(self.video),
