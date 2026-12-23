@@ -13,6 +13,7 @@ from pathlib import Path
 from PIL import Image
 
 BUNDLE = "frame-review-ledger.bundle/1"
+RANGED_BUNDLE = "frame-review-ledger.bundle/2"
 NOTE = "frame-review-ledger.observation/1"
 VIEWS = ("native", "preview", "automatic")
 DIGEST = re.compile(r"[0-9a-f]{64}\Z")
@@ -82,8 +83,23 @@ def sample(i, size, rgb):
     return dict(index=i, width=size[0], height=size[1], rgb_sha256=digest_rgb(size, rgb))
 
 
+def parse_range(value):
+    match = re.fullmatch(r"([0-9]+):([0-9]+)", value)
+    require(match, "--range must be START:END (inclusive, zero-based indexes)")
+    start, end = map(int, match.groups())
+    require(start <= end, "--range START must not exceed END")
+    return start, end
+
+
+def bounds(manifest):
+    return manifest.get("frame_range", (0, manifest["decoded_frames"] - 1))
+
+
 def prepare(args):
-    require(args.every > 0, "--every must be positive")
+    ranged = args.frame_range is not None
+    start, end = parse_range(args.frame_range) if ranged else (0, None)
+    every = args.every if args.every is not None else (1 if ranged else 30)
+    require(every > 0, "--every must be positive")
     require(not args.bundle.exists(), "output already exists; use a new directory")
     origin = sha_file(args.video)
     samples = []
@@ -92,14 +108,17 @@ def prepare(args):
         stage = Path(tmp)
 
         def capture(i, size, rgb):
-            if i % args.every == 0:
+            if i >= start and (end is None or i <= end) and (i - start) % every == 0:
                 Image.frombytes("RGB", size, rgb).save(png_path(stage, i))
                 samples.append(sample(i, size, rgb))
 
         n = decode(args.video, capture)
         require(sha_file(args.video) == origin, "source changed during decode")
-        manifest = dict(schema=BUNDLE, source_sha256=origin, every=args.every,
-                        decoded_frames=n, samples=samples)
+        require(end is None or end < n, f"range extends beyond {n} decoded frames")
+        manifest = dict(schema=RANGED_BUNDLE if ranged else BUNDLE, source_sha256=origin,
+                        every=every, decoded_frames=n, samples=samples)
+        if ranged:
+            manifest["frame_range"] = [start, end]
         (stage / "manifest.json").write_text(json.dumps(manifest) + "\n", encoding="utf8")
         args.bundle.mkdir()  # Exclusive: don't replace an existing directory.
         for item in samples:
@@ -130,16 +149,25 @@ def load_manifest(bundle):
     path = bundle / "manifest.json"
     require(path.is_file() and not path.is_symlink(), "missing or linked manifest")
     m = load_json(path.read_text(encoding="utf8"))
-    require(isinstance(m, dict) and m.get("schema") == BUNDLE, "unknown bundle schema")
+    require(isinstance(m, dict) and m.get("schema") in (BUNDLE, RANGED_BUNDLE),
+            "unknown bundle schema")
     n, step, rows = m.get("decoded_frames"), m.get("every"), m.get("samples")
     require(integer(n) and n > 0 and integer(step) and step > 0, "invalid decoded count/stride")
     require(DIGEST.fullmatch(str(m.get("source_sha256", ""))), "invalid source digest")
-    require(isinstance(rows, list) and len(rows) == (n - 1) // step + 1,
-            "sample count inconsistent with decoded count and stride")
+    if m["schema"] == RANGED_BUNDLE:
+        limits = m.get("frame_range")
+        require(isinstance(limits, list) and len(limits) == 2 and all(map(integer, limits))
+                and 0 <= limits[0] <= limits[1] < n, "invalid bundle frame range")
+    else:
+        require("frame_range" not in m, "whole-video v1 bundle cannot declare a frame range")
+    start, end = bounds(m)
+    require(isinstance(rows, list) and len(rows) == (end - start) // step + 1,
+            "sample count inconsistent with decoded range and stride")
     for j, row in enumerate(rows):
         require(isinstance(row, dict) and set(row) == {"index", "width", "height", "rgb_sha256"},
                 "invalid sample record")
-        require(integer(row["index"]) and row["index"] == j * step, "invalid or duplicate frame index")
+        require(integer(row["index"]) and row["index"] == start + j * step,
+                "invalid or duplicate frame index")
         require(all(integer(row[k]) and row[k] > 0 for k in ("width", "height"))
                 and DIGEST.fullmatch(str(row["rgb_sha256"])), "invalid sample geometry/digest")
     return m
@@ -163,9 +191,11 @@ def text_field(value):
 def make_note(args):
     m = load_manifest(args.bundle)
     require(text_field(args.reviewer) and text_field(args.note), "reviewer and note cannot be empty")
-    require(0 <= args.index < m["decoded_frames"] and args.index % m["every"] == 0,
+    start, end = bounds(m)
+    offset = args.index - start
+    require(start <= args.index <= end and offset % m["every"] == 0,
             "index was not sampled in this bundle")
-    row = m["samples"][args.index // m["every"]]
+    row = m["samples"][offset // m["every"]]
     verify_image(args.bundle, row)
     return dict(schema=NOTE, source_sha256=m["source_sha256"], index=args.index,
                 rgb_sha256=row["rgb_sha256"], reviewer=args.reviewer.strip(),
@@ -184,18 +214,26 @@ def missing_ranges(total, seen):
 
 
 def audit(args):
-    m = load_manifest(args.bundle)
     origin = sha_file(args.video)
-    require(m["source_sha256"] == origin, "bundle belongs to a different source file")
-    rows = {s["index"]: s for s in m["samples"]}
+    # Overlap is legitimate; keep *every* supplied PNG for verification, but
+    # count its absolute source index only once when calculating coverage.
+    rows, counts = {}, set()
+    for bundle in (args.bundle, *args.other_bundles):
+        m = load_manifest(bundle)
+        require(m["source_sha256"] == origin, "bundle belongs to a different source file")
+        counts.add(m["decoded_frames"])
+        for row in m["samples"]:
+            rows.setdefault(row["index"], []).append((bundle, row))
 
     def check(i, size, rgb):
         if i in rows:
-            require(sample(i, size, rgb) == rows[i], f"source pixels differ at frame {i}")
-            verify_image(args.bundle, rows[i])
+            actual = sample(i, size, rgb)
+            for bundle, declaration in rows[i]:
+                require(actual == declaration, f"source pixels differ at frame {i}")
+                verify_image(bundle, declaration)
 
     n = decode(args.video, check)
-    require(n == m["decoded_frames"], f"decoded {n} frames; manifest says {m['decoded_frames']}")
+    require(counts == {n}, f"decoded {n} frames; manifest counts: {sorted(counts)}")
     require(sha_file(args.video) == origin, "source changed during audit")
     seen, keys = {mode: set() for mode in VIEWS}, set()
     for path in args.ledgers:
@@ -207,7 +245,8 @@ def audit(args):
                     require(r.get("source_sha256") == origin, "note belongs to a different source")
                     i = r.get("index")
                     require(integer(i) and i in rows, "invalid or unsampled note index")
-                    require(r.get("rgb_sha256") == rows[i]["rgb_sha256"], "stale frame digest")
+                    # Every declaration at this index has matched the same source pixels.
+                    require(r.get("rgb_sha256") == rows[i][0][1]["rgb_sha256"], "stale frame digest")
                     view, who = r.get("view"), r.get("reviewer")
                     require(view in VIEWS and text_field(who) and text_field(r.get("note")),
                             "invalid mode, reviewer or note")
@@ -230,7 +269,10 @@ def main():
     prep = subs.add_parser("prepare", help="decode a local video and export selected native-size PNGs")
     prep.add_argument("video", type=Path)
     prep.add_argument("bundle", type=Path)
-    prep.add_argument("--every", type=int, default=30, help="export every Nth decoded frame (default: 30)")
+    prep.add_argument("--range", dest="frame_range", metavar="START:END",
+                      help="inclusive range of absolute decoded frame indexes (zero-based)")
+    prep.add_argument("--every", type=int,
+                      help="stride from the first selected index (default: 30, or 1 with --range)")
     note = subs.add_parser("note", help="emit one reviewer or automatic check record as JSONL")
     note.add_argument("bundle", type=Path)
     note.add_argument("index", type=int)
@@ -241,6 +283,9 @@ def main():
     verify.add_argument("video", type=Path)
     verify.add_argument("bundle", type=Path)
     verify.add_argument("ledgers", nargs="*", type=Path)
+    verify.add_argument("--also-bundle", action="append", dest="other_bundles",
+                        default=[], type=Path, metavar="DIR",
+                        help="additional bundle for the same video (repeatable; overlap allowed)")
     verify.add_argument("--require-native", action="store_true", help="exit 1 if coverage is incomplete")
     args = p.parse_args()
     try:
