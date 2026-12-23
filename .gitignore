@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+.venv/
+*.jsonl
+*.mp4
+*.mkv
+*.mov
+*.webm
+frame-*.png
+manifest.json
