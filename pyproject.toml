@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=77.0.3"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "frame-review-ledger"
+version = "0.1.0"
+description = "Audit per-frame video review notes against an exact source export."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = ["Pillow"]
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "FrameReviewLedger contributors" }]
+
+[project.urls]
+Repository = "https://github.com/mukhammad195/frame-review-ledger"
+Issues = "https://github.com/mukhammad195/frame-review-ledger/issues"
+
+[project.scripts]
+frame-review-ledger = "frame_review_ledger:main"
+
+[tool.setuptools]
+py-modules = ["frame_review_ledger"]

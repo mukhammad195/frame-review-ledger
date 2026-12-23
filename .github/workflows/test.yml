@@ -16,6 +16,22 @@ jobs:
       - name: Install local decoder and image support
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends ffmpeg python3-pil
+          sudo apt-get install -y --no-install-recommends ffmpeg python3-pil python3-venv
       - name: Test with synthetic video only
         run: /usr/bin/python3 -m unittest discover -s tests -v
+      - name: Build distributions and test the installed console command
+        shell: bash
+        run: |
+          work="$(mktemp -d "$RUNNER_TEMP/frame-review-package.XXXXXX")"
+          cd "$work"
+          unset PYTHONPATH
+          python3 -m venv build-env
+          build-env/bin/python -m pip install --disable-pip-version-check build
+          # build makes an sdist, then builds its wheel from that sdist.
+          build-env/bin/python -m build --outdir "$work/dist" "$GITHUB_WORKSPACE"
+          python3 -m venv run-env
+          run-env/bin/python -m pip install --disable-pip-version-check "$work"/dist/*.whl
+          ffmpeg -nostdin -v error -f lavfi -i color=size=48x32:rate=2 -frames:v 2 -c:v ffv1 demo.mkv
+          run-env/bin/frame-review-ledger prepare demo.mkv frames --every 1
+          run-env/bin/frame-review-ledger audit demo.mkv frames > coverage.json
+          run-env/bin/python -c 'import json; d=json.load(open("coverage.json")); assert (d["decoded_frames"], d["sampled_frames"], d["native_reviewed"]) == (2, 2, 0), d'
