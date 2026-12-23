@@ -8,3 +8,8 @@ __pycache__/
 *.webm
 frame-*.png
 manifest.json
+
+# Local package builds
+/build/
+/dist/
+/*.egg-info/

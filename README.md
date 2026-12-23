@@ -4,16 +4,31 @@
 
 Use it when deciding whether a new render needs another inspection, checking a partner's sample coverage, or preventing an old shot's notes from clearing a new export. No network service, API key, model, or licensed footage is required.
 
-## Try it
+## Install
 
-Use Python **3.11+**, Pillow and an FFmpeg executable with `-fps_mode passthrough` (for example, FFmpeg 6 or 7). On Debian/Ubuntu with a suitable system Python: `sudo apt install ffmpeg python3-pil`. Alternatively install FFmpeg separately and run `python -m pip install Pillow` in a virtual environment.
+Use Python **3.11+** and install FFmpeg separately. Its `ffmpeg` executable must be on your PATH and support `-fps_mode passthrough` (for example FFmpeg 6 or 7). To install from this repository:
+
+```sh
+git clone https://github.com/mukhammad195/frame-review-ledger.git
+cd frame-review-ledger
+python3 -m venv .venv
+. .venv/bin/activate
+python -m pip install .
+frame-review-ledger --help
+```
+
+These are POSIX shell commands; use `.\.venv\Scripts\Activate.ps1` for activation in Windows PowerShell. On Debian/Ubuntu, `sudo apt install ffmpeg python3-venv` provides the system tools. Pip installs the Python dependency (Pillow), not the FFmpeg executable. Once the environment is active, the command works from any directory. All media processing is local.
+
+Direct execution is still supported: from a checkout with Pillow and FFmpeg installed, substitute `python3 frame_review_ledger.py` for `frame-review-ledger` in any command below. No package install is needed in that mode.
+
+## Try it
 
 The following creates a seven-frame *synthetic* clip and exports frames **0, 3, 6**. Use a new/nonexistent output directory. Commands below use POSIX shell syntax.
 
 ```sh
 ffmpeg -nostdin -v error -f lavfi -i testsrc2=size=48x32:rate=5 -frames:v 7 -c:v ffv1 demo.mkv
-python3 frame_review_ledger.py prepare demo.mkv demo-frames --every 3
-python3 frame_review_ledger.py audit demo.mkv demo-frames
+frame-review-ledger prepare demo.mkv demo-frames --every 3
+frame-review-ledger audit demo.mkv demo-frames
 ```
 
 The last result includes `decoded_frames: 7`, `sampled_frames: 3`, `native_reviewed: 0`, and `missing_native_ranges: [[0,6]]` (zero-based, inclusive). **Preparing the bundle records no reviews.**
@@ -21,8 +36,8 @@ The last result includes `decoded_frames: 7`, `sampled_frames: 3`, `native_revie
 Open `demo-frames/frame-000000000.png` in your viewer and inspect it at native resolution. Only if you actually did so, issue an observation with your own note:
 
 ```sh
-python3 frame_review_ledger.py note demo-frames 0 --reviewer editor-a --view native --note "Replace with what you observed" >> alice.jsonl
-python3 frame_review_ledger.py audit demo.mkv demo-frames alice.jsonl
+frame-review-ledger note demo-frames 0 --reviewer editor-a --view native --note "Replace with what you observed" >> alice.jsonl
+frame-review-ledger audit demo.mkv demo-frames alice.jsonl
 ```
 
 In this example the number of native-size claims becomes **1/7**, not 1/3. For a full review, use `--every 1` from the start. A thumbnail, contact-sheet image or cropped detail counts as `preview`, not `native`. For a purely programmatic measurement use `automatic`. The tool does not run any such measurement itself.
@@ -32,7 +47,7 @@ In this example the number of native-size claims becomes **1/7**, not 1/3. For a
 Distribute the same bundle and keep separate JSONL files. Use stable, distinct reviewer labels; do not include contact details. Merge *reports*, not percentages:
 
 ```sh
-python3 frame_review_ledger.py audit movie.mp4 frames anna.jsonl boris.jsonl --require-native
+frame-review-ledger audit movie.mp4 frames anna.jsonl boris.jsonl --require-native
 ```
 
 ### Independent frame-review packets
@@ -40,21 +55,21 @@ python3 frame_review_ledger.py audit movie.mp4 frames anna.jsonl boris.jsonl --r
 A coordinator can export only the PNGs each reviewer needs. Collaborators who already have the same original video can prepare their own packets independently. For the seven-frame synthetic clip above:
 
 ```sh
-python3 frame_review_ledger.py prepare demo.mkv left-frames --range 0:3
-python3 frame_review_ledger.py prepare demo.mkv right-frames --range 4:6
+frame-review-ledger prepare demo.mkv left-frames --range 0:3
+frame-review-ledger prepare demo.mkv right-frames --range 4:6
 ```
 
 Send reviewers their respective folder, including its manifest. They can use `note` without downloading the video or any other reviewer's frames. Indexes are absolute: the right-hand packet starts at frame 4, not 0. For example, **only after actually inspecting the respective frames**, record your observations:
 
 ```sh
-python3 frame_review_ledger.py note left-frames 3 --view native --reviewer alice --note "Replace with your observation" >> alice.jsonl
-python3 frame_review_ledger.py note right-frames 4 --view native --reviewer boris --note "Replace with your observation" >> boris.jsonl
+frame-review-ledger note left-frames 3 --view native --reviewer alice --note "Replace with your observation" >> alice.jsonl
+frame-review-ledger note right-frames 4 --view native --reviewer boris --note "Replace with your observation" >> boris.jsonl
 ```
 
 On the auditing machine, gather the notes, the participating bundles and the original source:
 
 ```sh
-python3 frame_review_ledger.py audit demo.mkv left-frames alice.jsonl boris.jsonl --also-bundle right-frames --require-native
+frame-review-ledger audit demo.mkv left-frames alice.jsonl boris.jsonl --also-bundle right-frames --require-native
 ```
 
 With those two notes the result is **7 sampled, 2 native-size claims out of 7**, missing `[[0,2],[5,6]]`, exit 1. Repeat `--also-bundle DIR` for more packets. A claim outside every supplied packet is invalid. Overlap is allowed: every supplied copy is verified, even if another copy is intact, and each source index counts only once.
